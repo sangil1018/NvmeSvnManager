@@ -1,0 +1,347 @@
+using System.Diagnostics;
+using System.Globalization;
+using NvmeSvnManager.Models;
+
+namespace NvmeSvnManager.Services;
+
+public class BackupSchedulerService
+{
+    private const string TimestampFormat = "yyyyMMdd_HHmmss";
+    private readonly AppLogger _logger;
+
+    public BackupSchedulerService(AppLogger logger)
+    {
+        _logger = logger;
+    }
+
+    /// <summary>
+    /// 단일 저장소 루트 또는 다중 저장소 상위 폴더에서 SVN 저장소(format 파일 + db 폴더 보유) 자동 탐색
+    /// </summary>
+    public static List<string> DiscoverRepositories(string rootPath)
+    {
+        var repos = new List<string>();
+        if (string.IsNullOrWhiteSpace(rootPath) || !Directory.Exists(rootPath))
+            return repos;
+
+        if (IsSvnRepository(rootPath))
+        {
+            repos.Add(rootPath);
+            return repos;
+        }
+
+        foreach (var dir in Directory.GetDirectories(rootPath))
+        {
+            if (IsSvnRepository(dir))
+                repos.Add(dir);
+        }
+
+        return repos.OrderBy(p => p, StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    public static bool IsSvnRepository(string path) =>
+        File.Exists(Path.Combine(path, "format")) && Directory.Exists(Path.Combine(path, "db"));
+
+    /// <summary>
+    /// 원본 저장소와 백업 대상이 동일한 드라이브(파티션)인지 검사해 외장 SSD 자체 백업 실수를 방지합니다.
+    /// </summary>
+    public static bool AreOnSameDrive(string? sourcePath, string? destPath)
+    {
+        if (string.IsNullOrWhiteSpace(sourcePath) || string.IsNullOrWhiteSpace(destPath))
+            return false;
+
+        try
+        {
+            var srcRoot = Path.GetPathRoot(Path.GetFullPath(sourcePath));
+            var dstRoot = Path.GetPathRoot(Path.GetFullPath(destPath));
+            if (string.IsNullOrWhiteSpace(srcRoot) || string.IsNullOrWhiteSpace(dstRoot))
+                return false;
+
+            return srcRoot.Equals(dstRoot, StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static (Mutex? LockObj, bool Acquired) TryAcquireBackupMutex()
+    {
+        Mutex? mutex = null;
+        try
+        {
+            try
+            {
+                mutex = new Mutex(false, @"Global\NvmeSvnManager_BackupLock");
+            }
+            catch (UnauthorizedAccessException)
+            {
+                // 비관리자/제한 세션에서는 로컬 세션 뮤텍스로 폴백
+                mutex = new Mutex(false, @"Local\NvmeSvnManager_BackupLock");
+            }
+
+            try
+            {
+                bool acquired = mutex.WaitOne(0);
+                if (!acquired)
+                {
+                    mutex.Dispose();
+                    return (null, false);
+                }
+                return (mutex, true);
+            }
+            catch (AbandonedMutexException)
+            {
+                // 이전 프로세스가 비정상 종료된 경우 잠금을 정상 인계받음
+                return (mutex, true);
+            }
+        }
+        catch
+        {
+            mutex?.Dispose();
+            return (null, true);
+        }
+    }
+
+    public async Task<(bool Ok, string Summary)> RunBackupAsync(AppConfig config)
+    {
+        // 수동 백업(UI)과 예약 백업(--run-backup)의 동시 중복 실행 방지
+        var (backupMutex, lockAcquired) = TryAcquireBackupMutex();
+        if (!lockAcquired)
+        {
+            var msg = "다른 백업 작업이 이미 실행 중입니다. 완료 후 다시 시도하세요.";
+            _logger.Warn(msg);
+            return (false, msg);
+        }
+
+        try
+        {
+            return await RunBackupInternalAsync(config);
+        }
+        finally
+        {
+            if (backupMutex != null)
+            {
+                try { backupMutex.ReleaseMutex(); } catch { }
+                backupMutex.Dispose();
+            }
+        }
+    }
+
+    private async Task<(bool Ok, string Summary)> RunBackupInternalAsync(AppConfig config)
+    {
+        var sw = Stopwatch.StartNew();
+
+        // 1. 외장 드라이브 연결 및 경로 안전 검증 (빈 폴더 덮어쓰기 방지)
+        if (!DrivePowerService.IsPathOnAvailableDrive(config.RepositoryRoot) || !Directory.Exists(config.RepositoryRoot))
+        {
+            var msg = $"원본 저장소 경로에 접근할 수 없습니다(외장 SSD 분리 여부 확인): {config.RepositoryRoot}";
+            _logger.Error(msg);
+            return (false, msg);
+        }
+
+        var svnAdminPath = config.ResolveSvnAdminPath();
+        if (!File.Exists(svnAdminPath))
+        {
+            var msg = $"svnadmin.exe를 찾을 수 없습니다: {svnAdminPath}";
+            _logger.Error(msg);
+            return (false, msg);
+        }
+
+        if (string.IsNullOrWhiteSpace(config.BackupDestination))
+        {
+            var msg = "백업 저장 경로가 비어 있습니다.";
+            _logger.Error(msg);
+            return (false, msg);
+        }
+
+        // 원본 외장 SSD와 동일한 드라이브로의 백업 차단
+        if (AreOnSameDrive(config.RepositoryRoot, config.BackupDestination))
+        {
+            var msg = $"백업 저장 경로({config.BackupDestination})는 원본 외장 드라이브({config.RepositoryRoot})와 다른 물리 드라이브를 지정해야 합니다.";
+            _logger.Error(msg);
+            return (false, msg);
+        }
+
+        var repos = DiscoverRepositories(config.RepositoryRoot);
+        if (repos.Count == 0)
+        {
+            var msg = $"백업할 SVN 저장소가 발견되지 않았습니다: {config.RepositoryRoot}";
+            _logger.Warn(msg);
+            return (false, msg);
+        }
+
+        Directory.CreateDirectory(config.BackupDestination);
+        var stamp = DateTime.Now.ToString(TimestampFormat);
+        var sessionDir = Path.Combine(config.BackupDestination, stamp);
+        Directory.CreateDirectory(sessionDir);
+
+        int timeoutMs = Math.Clamp(config.BackupTimeoutMinutes, 5, 1440) * 60 * 1000;
+        int successCount = 0;
+        var failedRepos = new List<string>();
+
+        foreach (var repoPath in repos)
+        {
+            var repoName = Path.GetFileName(repoPath.TrimEnd('\\'));
+            var destRepoPath = Path.Combine(sessionDir, repoName);
+
+            _logger.Info($"hotcopy 시작: {repoName} → {destRepoPath}");
+            var (code, output) = await ProcessRunner.RunAsync(
+                svnAdminPath,
+                $"hotcopy \"{repoPath}\" \"{destRepoPath}\"",
+                timeoutMs: timeoutMs);
+
+            if (code != 0)
+            {
+                failedRepos.Add(repoName);
+                _logger.Error($"hotcopy 실패 ({repoName}, 코드 {code}): {output}");
+                continue;
+            }
+
+            if (config.VerifyBackupAfterHotcopy)
+            {
+                _logger.Info($"무결성 검증 시작 (svnadmin verify): {repoName}");
+                var (vCode, vOutput) = await ProcessRunner.RunAsync(
+                    svnAdminPath,
+                    $"verify -q \"{destRepoPath}\"",
+                    timeoutMs: timeoutMs);
+
+                if (vCode != 0)
+                {
+                    failedRepos.Add($"{repoName}(verify실패)");
+                    _logger.Error($"무결성 검증 실패 ({repoName}, 코드 {vCode}): {vOutput}");
+                    continue;
+                }
+                _logger.Info($"무결성 검증 통과: {repoName}");
+            }
+
+            successCount++;
+            _logger.Info($"hotcopy 완료: {repoName}");
+        }
+
+        // 실패/부분 실패 시 불완전한 폴더가 정상 백업 보존 개수 계산을 오염시키지 않도록 정리 또는 _FAILED 격리
+        int pruned = 0;
+        if (failedRepos.Count > 0)
+        {
+            try
+            {
+                if (successCount == 0 && Directory.Exists(sessionDir))
+                {
+                    Directory.Delete(sessionDir, recursive: true);
+                    _logger.Warn($"전체 실패한 빈 백업 폴더 정리: {sessionDir}");
+                }
+                else if (Directory.Exists(sessionDir))
+                {
+                    var failedDir = $"{sessionDir}_FAILED";
+                    Directory.Move(sessionDir, failedDir);
+                    _logger.Warn($"부분 실패한 백업 폴더를 보존 대상에서 격리: {failedDir}");
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.Warn($"실패 백업 폴더 격리 중 경고: {ex.Message}");
+            }
+        }
+        else if (config.RetentionCount > 0)
+        {
+            // 모든 저장소 백업 성공 시에만 오래된 백업 보존 정리 수행
+            var expired = GetExpiredBackupFolders(config.BackupDestination, config.RetentionCount);
+            foreach (var oldDir in expired)
+            {
+                try
+                {
+                    Directory.Delete(oldDir, recursive: true);
+                    pruned++;
+                    _logger.Info($"보존 주기 초과 백업 삭제: {oldDir}");
+                }
+                catch (Exception ex)
+                {
+                    _logger.Warn($"오래된 백업 삭제 실패({oldDir}): {ex.Message}");
+                }
+            }
+        }
+
+        sw.Stop();
+        bool allOk = failedRepos.Count == 0;
+        var summary = allOk
+            ? $"백업 성공: {successCount}개 저장소 ({sw.Elapsed.TotalSeconds:F1}초, 오래된 백업 {pruned}건 정리)"
+            : $"백업 부분/전체 실패: 성공 {successCount}개, 실패 {failedRepos.Count}개 ({string.Join(", ", failedRepos)})";
+
+        if (allOk) _logger.Info(summary);
+        else _logger.Error(summary);
+
+        return (allOk, summary);
+    }
+
+    public static List<string> GetExpiredBackupFolders(string backupDestination, int retentionCount)
+    {
+        if (retentionCount <= 0 || !Directory.Exists(backupDestination))
+            return new List<string>();
+
+        var validFolders = Directory.GetDirectories(backupDestination)
+            .Select(dir => new
+            {
+                Path = dir,
+                Name = Path.GetFileName(dir),
+                Parsed = DateTime.TryParseExact(
+                    Path.GetFileName(dir),
+                    TimestampFormat,
+                    CultureInfo.InvariantCulture,
+                    DateTimeStyles.None,
+                    out var dt) ? dt : (DateTime?)null
+            })
+            .Where(x => x.Parsed.HasValue)
+            .OrderByDescending(x => x.Parsed!.Value)
+            .ToList();
+
+        return validFolders
+            .Skip(retentionCount)
+            .Select(x => x.Path)
+            .ToList();
+    }
+
+    public static string BuildSchTasksCreateArguments(AppConfig config, string exePath)
+    {
+        // schtasks /TR 내부에서 공백 포함 실행 경로가 안전하게 파싱되도록 \"로 이스케이프
+        string tr = $"\\\"{exePath}\\\" --run-backup";
+        string schedulePart = config.ScheduleFrequency.Equals("WEEKLY", StringComparison.OrdinalIgnoreCase)
+            ? $"/SC WEEKLY /D {config.ScheduleDayOfWeek} /ST {config.ScheduleTime}"
+            : $"/SC DAILY /ST {config.ScheduleTime}";
+
+        // 로그오프 상태에서도 무인 예약 백업이 실행되도록 옵션에 따라 SYSTEM 계정 지정
+        string ruPart = config.RunScheduleAsSystem ? " /RU \"SYSTEM\"" : "";
+        return $"/Create /TN \"{config.TaskName}\" /TR \"{tr}\" {schedulePart}{ruPart} /RL HIGHEST /F";
+    }
+
+    public async Task<(bool Ok, string Log)> RegisterScheduleAsync(AppConfig config)
+    {
+        var exePath = Environment.ProcessPath;
+        if (string.IsNullOrWhiteSpace(exePath) || !File.Exists(exePath))
+            return (false, "현재 실행 파일 경로를 확인할 수 없습니다.");
+
+        if (!TimeSpan.TryParseExact(config.ScheduleTime, @"hh\:mm", CultureInfo.InvariantCulture, out _))
+            return (false, "스케줄 시간 형식이 올바르지 않습니다 (예: 03:00).");
+
+        string args = BuildSchTasksCreateArguments(config, exePath);
+        var (code, output) = await ProcessRunner.RunAsync("schtasks.exe", args);
+
+        string accountLabel = config.RunScheduleAsSystem ? "SYSTEM 무인 실행" : "현재 사용자";
+        return code == 0
+            ? (true, $"작업 스케줄러 등록 완료 ({config.TaskName} / {config.ScheduleFrequency} {config.ScheduleTime} / {accountLabel})")
+            : (false, $"작업 스케줄러 등록 실패 (코드 {code}): {output}");
+    }
+
+    public async Task<(bool Ok, string Log)> DeleteScheduleAsync(string taskName)
+    {
+        var (code, output) = await ProcessRunner.RunAsync("schtasks.exe", $"/Delete /TN \"{taskName}\" /F");
+        return code == 0
+            ? (true, $"작업 스케줄러 '{taskName}' 삭제 완료")
+            : (false, $"작업 스케줄러 삭제 실패 (코드 {code}): {output}");
+    }
+
+    public async Task<string> QueryScheduleStatusAsync(string taskName)
+    {
+        var (code, output) = await ProcessRunner.RunAsync("schtasks.exe", $"/Query /TN \"{taskName}\" /FO LIST");
+        if (code != 0) return "미등록";
+        return output;
+    }
+}

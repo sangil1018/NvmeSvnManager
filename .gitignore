@@ -1,0 +1,17 @@
+# .NET 빌드 산출물 및 배포 폴더 (릴리즈 에셋으로 별도 업로드)
+bin/
+obj/
+publish/
+publish-standalone/
+
+# IDE 및 사용자 로컬 파일
+.vs/
+.vscode/
+*.user
+*.suo
+*.cache
+
+# 런타임 생성 설정 및 로그
+config.json
+logs/
+*.log
