@@ -40,6 +40,29 @@
 
 > **보관 위치 권장**: 매니저 EXE는 외장 SSD 대신 **각 PC의 내장 드라이브(예: `C:\Tools\NvmeSvnManager\`)**에 두고 실행하세요. 외장 SSD가 분리되었을 때도 분리 감지 알림과 오류 로그가 정상 기록됩니다.
 
+### 권장 외장 NVMe SSD(`S:\`) 폴더 구조 및 각 PC 내장 파일 위치
+
+```text
+S:\                              (외장 NVMe SSD, NTFS 포맷 필수)
+├── Repositories\                ◀ [필수] SVN 저장소 본체 (프로젝트·이력·계정 passwd 포함)
+│   ├── ProjectA\
+│   └── SharedAssets\
+└── _SvnKit\                     ◀ [권장] 새 PC(B, C) 초기 세팅용 배포 폴더
+    ├── NvmeSvnManager.exe       ◀ 독립 실행형(publish-standalone\NvmeSvnManager.exe, 68.45 MB)
+    ├── Subversion\              ◀ (선택) 포터블 svnserve.exe / svnadmin.exe 폴더
+    └── Docs\                    ◀ (선택) 매뉴얼·운영 시나리오 PDF 2종
+        ├── NvmeSvnManager_UserManual.pdf
+        └── NvmeSvnManager_OperationsScenario.pdf
+```
+
+| 구분 | 항목 | 권장 위치 | 이유 |
+| :--- | :--- | :--- | :--- |
+| **외장 SSD** | SVN 저장소 본체 | `S:\Repositories\` | 프로젝트 이력·계정(`passwd`)·설정(`svnserve.conf`) 휴대 |
+| **외장 SSD** | 새 PC 배포용 키트 | `S:\_SvnKit\` | `.NET` 불필요 독립 실행형 EXE·문서 보관(새 PC에 복사해 사용) |
+| **각 PC 내장** | 실제 실행용 매니저 EXE | `C:\Tools\NvmeSvnManager\` | SSD 분리 시에도 트레이 감시·로그·자동 복구가 정상 동작 |
+| **각 PC 내장** | 작업 사본 (Checkout 폴더) | `C:\Work\ProjectA\` | PC A ↔ B ↔ C `svn update` 흐름 유지 및 SSD 분실 시 이중 안전망 |
+| **각 PC 내장** | 백업 폴더 (`hotcopy`) | `D:\SVN_Backups\` | 외장 SSD 고장 대비 (동일 드라이브 백업은 매니저에서 자동 차단) |
+
 ---
 
 ## 2. 화면 공통 구성 (상단 상태바 & 하단 로그)

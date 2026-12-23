@@ -27,6 +27,34 @@ flowchart LR
 
 ---
 
+## 권장 외장 SSD(`S:\`) 폴더 구조 및 각 PC 내장 파일 위치
+
+### 1. 외장 NVMe SSD(`S:\`)에 넣어 다닐 파일
+```text
+S:\                              (NTFS 포맷 필수)
+├── Repositories\                ◀ [필수] SVN 저장소 본체 (프로젝트·이력·계정 passwd 포함)
+│   ├── ProjectA\
+│   └── SharedAssets\
+└── _SvnKit\                     ◀ [권장] 새 PC(B, C) 초기 세팅용 배포 폴더
+    ├── NvmeSvnManager.exe       ◀ 독립 실행형(publish-standalone\NvmeSvnManager.exe, 68.45 MB)
+    ├── Subversion\              ◀ (선택) 포터블 svnserve.exe / svnadmin.exe 폴더
+    └── Docs\                    ◀ (선택) 매뉴얼·운영 시나리오 PDF 2종
+        ├── NvmeSvnManager_UserManual.pdf
+        └── NvmeSvnManager_OperationsScenario.pdf
+```
+
+### 2. 외장 SSD가 아닌 각 PC 내장 드라이브에 두어야 할 파일
+
+| 항목 | 권장 위치 | 이유 |
+| :--- | :--- | :--- |
+| **실제 실행용 `NvmeSvnManager.exe`** | 각 PC 내장 (`C:\Tools\NvmeSvnManager\`) | 외장 SSD(`S:\_SvnKit\`)에서 복사해 내장에서 실행해야 SSD 분리 시 트레이 감시·로그·자동 복구가 정상 작동 |
+| **작업 사본 (Checkout 폴더)** | 각 PC 내장 (`C:\Work\ProjectA`) | PC A ↔ B ↔ C 간 `svn update` 흐름 유지 및 외장 SSD 분실 시 이중 안전망 |
+| **백업 폴더 (`hotcopy`)** | 각 PC 내장 (`D:\SVN_Backups`) | 외장 SSD 고장 대비 (동일 드라이브 백업은 매니저에서 자동 차단됨) |
+
+> **요약**: 외장 SSD에는 **`Repositories\`**와 새 PC 복사용 **`_SvnKit\NvmeSvnManager.exe`(독립 실행형)**만 넣어 다니고, 새 PC에 처음 연결할 때 `NvmeSvnManager.exe`를 그 PC의 `C:\Tools\NvmeSvnManager\`로 한 번 복사해 실행하면 됩니다.
+
+---
+
 ## 시나리오 1: 외장 NVMe SSD 최초 준비 (PC A)
 
 ### Step 1-1. 외장 SSD 연결 및 파일시스템 점검 (`exFAT` 경고 확인)
