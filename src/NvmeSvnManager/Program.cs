@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Text;
 using NvmeSvnManager.Models;
 using NvmeSvnManager.Services;
@@ -6,6 +7,16 @@ namespace NvmeSvnManager;
 
 internal static class Program
 {
+    private const string GuiMutexName = @"Local\NvmeSvnManager_GuiSingleInstance";
+    public static readonly uint RestoreWindowMessage = RegisterWindowMessage("NvmeSvnManager_RestoreWindow");
+    private static readonly IntPtr HwndBroadcast = new(0xffff);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern uint RegisterWindowMessage(string lpString);
+
+    [DllImport("user32.dll")]
+    private static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
     [STAThread]
     static int Main(string[] args)
     {
@@ -15,6 +26,14 @@ internal static class Program
         if (args.Any(a => a.Equals("--run-backup", StringComparison.OrdinalIgnoreCase)))
         {
             return RunHeadlessBackupAsync().GetAwaiter().GetResult();
+        }
+
+        using var singleInstanceMutex = new Mutex(true, GuiMutexName, out bool createdNew);
+        if (!createdNew)
+        {
+            if (RestoreWindowMessage != 0)
+                PostMessage(HwndBroadcast, RestoreWindowMessage, IntPtr.Zero, IntPtr.Zero);
+            return 0;
         }
 
         bool startMinimized = args.Any(a => a.Equals("--minimized", StringComparison.OrdinalIgnoreCase));

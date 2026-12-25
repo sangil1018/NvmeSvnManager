@@ -6,12 +6,25 @@ namespace NvmeSvnManager.Services;
 
 public static class ProcessRunner
 {
+    private static Encoding ResolveOemEncoding()
+    {
+        try
+        {
+            return Encoding.GetEncoding(CultureInfo.CurrentCulture.TextInfo.OEMCodePage);
+        }
+        catch
+        {
+            return Encoding.UTF8;
+        }
+    }
+
     public static async Task<(int ExitCode, string Output)> RunAsync(
         string fileName,
         string arguments,
-        int timeoutMs = 120_000)
+        int timeoutMs = 120_000,
+        CancellationToken cancellationToken = default)
     {
-        var oemEncoding = Encoding.GetEncoding(CultureInfo.CurrentCulture.TextInfo.OEMCodePage);
+        var oemEncoding = ResolveOemEncoding();
 
         var psi = new ProcessStartInfo
         {
@@ -26,23 +39,44 @@ public static class ProcessRunner
         };
 
         using var proc = new Process { StartInfo = psi };
-        proc.Start();
+        try
+        {
+            if (!proc.Start())
+                return (-1, $"프로세스 시작에 실패했습니다: {fileName}");
+        }
+        catch (Exception ex)
+        {
+            return (-1, $"프로세스 실행 실패 ({fileName}): {ex.Message}");
+        }
 
         var stdoutTask = proc.StandardOutput.ReadToEndAsync();
         var stderrTask = proc.StandardError.ReadToEndAsync();
 
-        using var cts = new CancellationTokenSource(timeoutMs);
+        using var timeoutCts = new CancellationTokenSource(timeoutMs);
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(timeoutCts.Token, cancellationToken);
         try
         {
-            await proc.WaitForExitAsync(cts.Token);
+            await proc.WaitForExitAsync(linkedCts.Token);
         }
         catch (OperationCanceledException)
         {
             try { proc.Kill(entireProcessTree: true); } catch { }
+            // 프로세스 강제 종료 후 스트림 태스크의 미관찰 예외 방지
+            _ = stdoutTask.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+            _ = stderrTask.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+
+            if (cancellationToken.IsCancellationRequested)
+                return (-1, $"명령 실행이 취소되었습니다: {fileName} {arguments}");
+
             return (-1, $"명령 실행 시간 초과 ({timeoutMs / 1000}초): {fileName} {arguments}");
         }
 
-        var combined = (await stdoutTask + Environment.NewLine + await stderrTask).Trim();
+        string stdout = "";
+        string stderr = "";
+        try { stdout = await stdoutTask; } catch { }
+        try { stderr = await stderrTask; } catch { }
+
+        var combined = (stdout + Environment.NewLine + stderr).Trim();
         return (proc.ExitCode, combined);
     }
 }

@@ -1,9 +1,13 @@
+using System.Globalization;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace NvmeSvnManager.Models;
 
 public class AppConfig
 {
+    private const string BackupTimeFormat = "yyyy-MM-dd HH:mm:ss";
+
     // SVN 서비스 설정
     public string ServiceName { get; set; } = "NvmeSvnServer";
     public string SvnServePath { get; set; } = @"C:\Program Files\Subversion\bin\svnserve.exe";
@@ -29,6 +33,12 @@ public class AppConfig
     public bool VerifyBackupAfterHotcopy { get; set; } = false;
     // 로그오프 상태에서도 무인 예약 백업이 동작하도록 SYSTEM 계정으로 등록 여부
     public bool RunScheduleAsSystem { get; set; } = true;
+
+    // UI 모드 ("Easy" 또는 "Advanced")
+    public string UiMode { get; set; } = "Easy";
+
+    [JsonIgnore]
+    public bool IsEasyMode => !UiMode.Equals("Advanced", StringComparison.OrdinalIgnoreCase);
 
     // 안전 & UI 설정
     public bool MinimizeToTray { get; set; } = false;
@@ -64,6 +74,40 @@ public class AppConfig
         return new AppConfig();
     }
 
+    /// <summary>
+    /// 디스크의 config.json에 예약 백업(--run-backup) 등 외부 프로세스가 기록한
+    /// 더 최신의 LastBackupTime/LastBackupStatus가 있으면 메모리 상태로 병합합니다.
+    /// </summary>
+    public bool MergeExternalBackupStatus(string? customPath = null)
+    {
+        var path = customPath ?? ConfigPath;
+        if (!File.Exists(path)) return false;
+
+        try
+        {
+            var disk = Load(path);
+            if (string.IsNullOrWhiteSpace(disk.LastBackupTime)) return false;
+
+            bool diskHasTime = DateTime.TryParseExact(
+                disk.LastBackupTime, BackupTimeFormat, CultureInfo.InvariantCulture, DateTimeStyles.None, out var diskDt);
+            bool memHasTime = DateTime.TryParseExact(
+                LastBackupTime, BackupTimeFormat, CultureInfo.InvariantCulture, DateTimeStyles.None, out var memDt);
+
+            bool shouldUpdate = string.IsNullOrWhiteSpace(LastBackupTime)
+                || (diskHasTime && (!memHasTime || diskDt > memDt));
+
+            if (!shouldUpdate) return false;
+
+            LastBackupTime = disk.LastBackupTime;
+            LastBackupStatus = disk.LastBackupStatus;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     public void Save(string? customPath = null)
     {
         var path = customPath ?? ConfigPath;
@@ -72,7 +116,19 @@ public class AppConfig
             Directory.CreateDirectory(dir);
 
         var options = new JsonSerializerOptions { WriteIndented = true };
-        File.WriteAllText(path, JsonSerializer.Serialize(this, options));
+        var json = JsonSerializer.Serialize(this, options);
+
+        var tmpPath = path + ".tmp";
+        try
+        {
+            File.WriteAllText(tmpPath, json);
+            File.Move(tmpPath, path, overwrite: true);
+        }
+        catch
+        {
+            try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+            File.WriteAllText(path, json);
+        }
     }
 
     public string ResolveSvnAdminPath()

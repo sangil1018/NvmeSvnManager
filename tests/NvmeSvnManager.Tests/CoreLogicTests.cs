@@ -1,5 +1,6 @@
 using NvmeSvnManager.Models;
 using NvmeSvnManager.Services;
+using NvmeSvnManager.UI;
 using Xunit;
 
 namespace NvmeSvnManager.Tests;
@@ -287,5 +288,229 @@ realm = My Repo
         {
             if (File.Exists(tempFile)) File.Delete(tempFile);
         }
+    }
+
+    [Theory]
+    [InlineData("NvmeSvnServer", true)]
+    [InlineData("My_SVN-01", true)]
+    [InlineData("", false)]
+    [InlineData("   ", false)]
+    [InlineData("Bad\"Name", false)]
+    [InlineData("Bad/Name", false)]
+    [InlineData(@"Bad\Name", false)]
+    public void ValidateServiceName_RejectsInvalidAndAcceptsValidNames(string name, bool expectedValid)
+    {
+        var (valid, _, _) = SvnServiceManager.ValidateServiceName(name);
+        Assert.Equal(expectedValid, valid);
+    }
+
+    [Theory]
+    [InlineData("ProjectA", true)]
+    [InlineData("team-repo_1", true)]
+    [InlineData("", false)]
+    [InlineData(".", false)]
+    [InlineData("..", false)]
+    [InlineData("bad/name", false)]
+    [InlineData("bad:name", false)]
+    public void ValidateRepositoryName_RejectsDotTraversalAndInvalidChars(string name, bool expectedValid)
+    {
+        var (valid, _, _) = SvnServiceManager.ValidateRepositoryName(name);
+        Assert.Equal(expectedValid, valid);
+    }
+
+    [Fact]
+    public void BuildSvnUrl_FormatsStandardAndEncodedNames()
+    {
+        Assert.Equal("svn://127.0.0.1:3690/ProjectA", SvnServiceManager.BuildSvnUrl(3690, "ProjectA"));
+        Assert.Equal("svn://127.0.0.1:4690/My%20Repo", SvnServiceManager.BuildSvnUrl(4690, "My Repo"));
+        Assert.Equal("svn://127.0.0.1:3690/", SvnServiceManager.BuildSvnUrl(3690, ""));
+    }
+
+    [Theory]
+    [InlineData("E:", "S:", true)]
+    [InlineData("C:", "S:", false)]
+    [InlineData("S:", "S:", false)]
+    [InlineData("E:", "D:", false)]
+    [InlineData("12", "S:", false)]
+    public void ValidateDriveLetterChange_BlocksSystemAndDuplicateAndSameLetter(string cur, string tgt, bool expectedValid)
+    {
+        var existing = new[] { @"C:\", @"D:\", @"E:\" };
+        var (valid, _, _, _) = DrivePowerService.ValidateDriveLetterChange(cur, tgt, existing);
+        Assert.Equal(expectedValid, valid);
+    }
+
+    [Fact]
+    public void ParseScheduleSummary_ParsesKoreanAndEnglishSchtasksOutput()
+    {
+        var (unreg, isReg0) = BackupSchedulerService.ParseScheduleSummary("미등록", "MyTask");
+        Assert.False(isReg0);
+        Assert.Equal("미등록", unreg);
+
+        string ko = """
+폴더: \
+호스트 이름:     DEV-PC
+작업 이름:       \NvmeSvnManager_AutoBackup
+다음 실행 시간:  2026-12-26 오전 3:00:00
+상태:            준비
+""";
+        var (sumKo, isRegKo) = BackupSchedulerService.ParseScheduleSummary(ko, "NvmeSvnManager_AutoBackup");
+        Assert.True(isRegKo);
+        Assert.Contains("2026-12-26 오전 3:00:00", sumKo);
+        Assert.Contains("준비", sumKo);
+
+        string en = """
+TaskName:      \NvmeSvnManager_AutoBackup
+Next Run Time: 12/26/2026 3:00:00 AM
+Status:        Ready
+""";
+        var (sumEn, isRegEn) = BackupSchedulerService.ParseScheduleSummary(en, "NvmeSvnManager_AutoBackup");
+        Assert.True(isRegEn);
+        Assert.Contains("12/26/2026 3:00:00 AM", sumEn);
+        Assert.Contains("Ready", sumEn);
+    }
+
+    [Fact]
+    public void IsBackupDestinationAccessible_HandlesDriveAndUncPaths()
+    {
+        Assert.False(BackupSchedulerService.IsBackupDestinationAccessible(""));
+        Assert.False(BackupSchedulerService.IsBackupDestinationAccessible("relative\\backups"));
+        // 현재 실행 중인 임시 폴더의 드라이브는 접근 가능해야 함
+        Assert.True(BackupSchedulerService.IsBackupDestinationAccessible(Path.GetTempPath()));
+        // 존재하지 않는 드라이브/UNC 공유는 false
+        Assert.False(BackupSchedulerService.IsBackupDestinationAccessible(@"\\nonexistent-host-xyz\share\backups"));
+    }
+
+    [Fact]
+    public void AppConfig_MergeExternalBackupStatus_PreservesNewerHeadlessResult()
+    {
+        var tempFile = Path.Combine(Path.GetTempPath(), $"config_merge_{Guid.NewGuid():N}.json");
+        try
+        {
+            var onDisk = new AppConfig
+            {
+                LastBackupTime = "2026-12-25 03:00:10",
+                LastBackupStatus = "성공"
+            };
+            onDisk.Save(tempFile);
+
+            var inMemory = new AppConfig
+            {
+                LastBackupTime = "2026-12-24 03:00:05",
+                LastBackupStatus = "실패"
+            };
+
+            Assert.True(inMemory.MergeExternalBackupStatus(tempFile));
+            Assert.Equal("2026-12-25 03:00:10", inMemory.LastBackupTime);
+            Assert.Equal("성공", inMemory.LastBackupStatus);
+
+            // 메모리가 더 최신이면 덮어쓰지 않아야 함
+            inMemory.LastBackupTime = "2026-12-26 03:00:00";
+            inMemory.LastBackupStatus = "실패";
+            Assert.False(inMemory.MergeExternalBackupStatus(tempFile));
+            Assert.Equal("2026-12-26 03:00:00", inMemory.LastBackupTime);
+            Assert.Equal("실패", inMemory.LastBackupStatus);
+        }
+        finally
+        {
+            if (File.Exists(tempFile)) File.Delete(tempFile);
+        }
+    }
+
+    [Fact]
+    public void UiTheme_CreateAppIcon_CreatesValidDisposableIcon()
+    {
+        using var icon = UiTheme.CreateAppIcon();
+        Assert.NotNull(icon);
+        Assert.True(icon.Width > 0 && icon.Height > 0);
+    }
+
+    [Fact]
+    public void AppConfig_DefaultsToEasyMode_AndRoundTripsUiMode()
+    {
+        var defaults = new AppConfig();
+        Assert.Equal("Easy", defaults.UiMode);
+        Assert.True(defaults.IsEasyMode);
+
+        var tempFile = Path.Combine(Path.GetTempPath(), $"config_mode_{Guid.NewGuid():N}.json");
+        try
+        {
+            var adv = new AppConfig { UiMode = "Advanced" };
+            Assert.False(adv.IsEasyMode);
+            adv.Save(tempFile);
+
+            var loaded = AppConfig.Load(tempFile);
+            Assert.Equal("Advanced", loaded.UiMode);
+            Assert.False(loaded.IsEasyMode);
+        }
+        finally
+        {
+            if (File.Exists(tempFile)) File.Delete(tempFile);
+        }
+    }
+
+    [Fact]
+    public void SuggestTargetDriveLetter_PrefersSAndFallsBackToFreeLetter()
+    {
+        Assert.Equal("S:", DrivePowerService.SuggestTargetDriveLetter(new[] { @"C:\", @"D:\", @"E:\" }, "S:"));
+        Assert.Equal("T:", DrivePowerService.SuggestTargetDriveLetter(new[] { @"C:\", @"D:\", @"S:\" }, "S:"));
+        Assert.Equal("R:", DrivePowerService.SuggestTargetDriveLetter(new[] { @"C:\", @"S:\", @"T:\" }, "S:"));
+    }
+
+    [Fact]
+    public void IsSafeEjectTargetDeviceId_AllowsUsbStorageAndBlocksHubs()
+    {
+        var hubs = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            @"USB\VID_05E3&PID_0626\5&12345"
+        };
+
+        Assert.True(DrivePowerService.IsSafeEjectTargetDeviceId(@"USBSTOR\DISK&VEN_SAMSUNG&PROD_T7\12345", hubs));
+        Assert.True(DrivePowerService.IsSafeEjectTargetDeviceId(@"USB\VID_0BDA&PID_9210\0123456789", hubs));
+        Assert.False(DrivePowerService.IsSafeEjectTargetDeviceId(@"USB\ROOT_HUB30\4&12345", hubs));
+        Assert.False(DrivePowerService.IsSafeEjectTargetDeviceId(@"USB\VID_05E3&PID_0626\5&12345", hubs));
+        Assert.False(DrivePowerService.IsSafeEjectTargetDeviceId(@"PCI\VEN_144D&DEV_A808\4&1234", hubs));
+    }
+
+    [Fact]
+    public void ParseServiceConfigMatches_DetectsMatchingAndMismatchedScQcOutput()
+    {
+        string qcOutput = """
+[SC] QueryServiceConfig 성공
+
+SERVICE_NAME: NvmeSvnServer
+        BINARY_PATH_NAME   : "C:\Program Files\Subversion\bin\svnserve.exe" --service -r "S:\Repositories" --listen-port 3690
+""";
+        Assert.True(SvnServiceManager.ParseServiceConfigMatches(
+            qcOutput,
+            @"C:\Program Files\Subversion\bin\svnserve.exe",
+            @"S:\Repositories",
+            3690));
+
+        Assert.False(SvnServiceManager.ParseServiceConfigMatches(
+            qcOutput,
+            @"C:\Program Files\Subversion\bin\svnserve.exe",
+            @"S:\Repositories",
+            4690));
+
+        Assert.False(SvnServiceManager.ParseServiceConfigMatches(
+            qcOutput,
+            @"C:\Program Files\Subversion\bin\svnserve.exe",
+            @"T:\Repositories",
+            3690));
+    }
+
+    [Fact]
+    public void SuggestSafeBackupDestination_ExcludesRepoDriveAndPrefersDataDrive()
+    {
+        Assert.Equal(
+            @"D:\SVN_Backups",
+            BackupSchedulerService.SuggestSafeBackupDestination(@"S:\Repositories", new[] { @"C:\", @"D:\", @"S:\" }));
+
+        Assert.Equal(
+            @"C:\SVN_Backups",
+            BackupSchedulerService.SuggestSafeBackupDestination(@"S:\Repositories", new[] { @"C:\", @"S:\" }));
+
+        Assert.Null(
+            BackupSchedulerService.SuggestSafeBackupDestination(@"S:\Repositories", new[] { @"S:\" }));
     }
 }

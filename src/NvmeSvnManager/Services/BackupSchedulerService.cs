@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Text.RegularExpressions;
 using NvmeSvnManager.Models;
 
 namespace NvmeSvnManager.Services;
@@ -20,19 +21,29 @@ public class BackupSchedulerService
     public static List<string> DiscoverRepositories(string rootPath)
     {
         var repos = new List<string>();
-        if (string.IsNullOrWhiteSpace(rootPath) || !Directory.Exists(rootPath))
+        if (string.IsNullOrWhiteSpace(rootPath))
             return repos;
 
-        if (IsSvnRepository(rootPath))
+        try
         {
-            repos.Add(rootPath);
-            return repos;
+            if (!Directory.Exists(rootPath))
+                return repos;
+
+            if (IsSvnRepository(rootPath))
+            {
+                repos.Add(rootPath);
+                return repos;
+            }
+
+            foreach (var dir in Directory.GetDirectories(rootPath))
+            {
+                if (IsSvnRepository(dir))
+                    repos.Add(dir);
+            }
         }
-
-        foreach (var dir in Directory.GetDirectories(rootPath))
+        catch
         {
-            if (IsSvnRepository(dir))
-                repos.Add(dir);
+            // 분리 직전 드라이브나 접근 권한 제한 폴더에서 UI/백업 탐색이 크래시되지 않도록 안전 반환
         }
 
         return repos.OrderBy(p => p, StringComparer.OrdinalIgnoreCase).ToList();
@@ -40,6 +51,52 @@ public class BackupSchedulerService
 
     public static bool IsSvnRepository(string path) =>
         File.Exists(Path.Combine(path, "format")) && Directory.Exists(Path.Combine(path, "db"));
+
+    /// <summary>
+    /// 백업 저장 경로(로컬 드라이브 문자 또는 UNC 공유 경로)의 루트 접근 가능 여부를 확인합니다.
+    /// </summary>
+    public static bool IsBackupDestinationAccessible(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return false;
+
+        try
+        {
+            if (!Path.IsPathRooted(path)) return false;
+
+            if (path.StartsWith(@"\\", StringComparison.Ordinal))
+            {
+                var root = Path.GetPathRoot(path);
+                return !string.IsNullOrWhiteSpace(root) && Directory.Exists(root);
+            }
+
+            return DrivePowerService.IsPathOnAvailableDrive(path);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// 원본 저장소와 다른 물리 드라이브 중 데이터 드라이브(비-C:)를 우선 선택해 안전한 백업 경로를 추천합니다.
+    /// </summary>
+    public static string? SuggestSafeBackupDestination(
+        string? repoRoot,
+        IEnumerable<string> readyDriveRoots,
+        string folderName = "SVN_Backups")
+    {
+        var candidates = readyDriveRoots
+            .Where(r => !string.IsNullOrWhiteSpace(r))
+            .Select(r => r.EndsWith("\\") ? r : r + "\\")
+            .Where(r => !AreOnSameDrive(repoRoot, r))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(r => r.StartsWith("C:", StringComparison.OrdinalIgnoreCase) ? 1 : 0)
+            .ThenBy(r => r, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (candidates.Count == 0) return null;
+        return Path.Combine(candidates[0], folderName);
+    }
 
     /// <summary>
     /// 원본 저장소와 백업 대상이 동일한 드라이브(파티션)인지 검사해 외장 SSD 자체 백업 실수를 방지합니다.
@@ -154,6 +211,13 @@ public class BackupSchedulerService
             return (false, msg);
         }
 
+        if (!IsBackupDestinationAccessible(config.BackupDestination))
+        {
+            var msg = $"백업 대상 경로의 드라이브에 접근할 수 없습니다: {config.BackupDestination}";
+            _logger.Error(msg);
+            return (false, msg);
+        }
+
         // 원본 외장 SSD와 동일한 드라이브로의 백업 차단
         if (AreOnSameDrive(config.RepositoryRoot, config.BackupDestination))
         {
@@ -170,10 +234,27 @@ public class BackupSchedulerService
             return (false, msg);
         }
 
-        Directory.CreateDirectory(config.BackupDestination);
-        var stamp = DateTime.Now.ToString(TimestampFormat);
-        var sessionDir = Path.Combine(config.BackupDestination, stamp);
-        Directory.CreateDirectory(sessionDir);
+        string sessionDir;
+        try
+        {
+            Directory.CreateDirectory(config.BackupDestination);
+            var stamp = DateTime.Now.ToString(TimestampFormat);
+            sessionDir = Path.Combine(config.BackupDestination, stamp);
+            if (Directory.Exists(sessionDir))
+            {
+                // 동일 초 내 연속 백업 시 타임스탬프 포맷을 유지하기 위해 다음 초까지 대기
+                await Task.Delay(1050);
+                stamp = DateTime.Now.ToString(TimestampFormat);
+                sessionDir = Path.Combine(config.BackupDestination, stamp);
+            }
+            Directory.CreateDirectory(sessionDir);
+        }
+        catch (Exception ex)
+        {
+            var msg = $"백업 폴더 생성 실패 ({config.BackupDestination}): {ex.Message}";
+            _logger.Error(msg);
+            return (false, msg);
+        }
 
         int timeoutMs = Math.Clamp(config.BackupTimeoutMinutes, 5, 1440) * 60 * 1000;
         int successCount = 0;
@@ -310,6 +391,38 @@ public class BackupSchedulerService
         // 로그오프 상태에서도 무인 예약 백업이 실행되도록 옵션에 따라 SYSTEM 계정 지정
         string ruPart = config.RunScheduleAsSystem ? " /RU \"SYSTEM\"" : "";
         return $"/Create /TN \"{config.TaskName}\" /TR \"{tr}\" {schedulePart}{ruPart} /RL HIGHEST /F";
+    }
+
+    public static (string Summary, bool IsRegistered) ParseScheduleSummary(string schtasksOutput, string taskName)
+    {
+        if (string.IsNullOrWhiteSpace(schtasksOutput) || schtasksOutput.Trim() == "미등록")
+            return ("미등록", false);
+
+        string? nextRun = null;
+        string? status = null;
+
+        foreach (var rawLine in schtasksOutput.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+        {
+            var line = rawLine.Trim();
+            if (nextRun == null)
+            {
+                var m = Regex.Match(line, @"^(?:다음 실행 시간|Next Run Time)\s*:\s*(.+)$", RegexOptions.IgnoreCase);
+                if (m.Success) nextRun = m.Groups[1].Value.Trim();
+            }
+            if (status == null)
+            {
+                var m = Regex.Match(line, @"^(?:상태|Status)\s*:\s*(.+)$", RegexOptions.IgnoreCase);
+                if (m.Success) status = m.Groups[1].Value.Trim();
+            }
+        }
+
+        if (!string.IsNullOrEmpty(nextRun))
+        {
+            var statusSuffix = string.IsNullOrEmpty(status) ? "" : $" ({status})";
+            return ($"등록됨 · 다음 실행: {nextRun}{statusSuffix}", true);
+        }
+
+        return ($"등록됨 ({taskName})", true);
     }
 
     public async Task<(bool Ok, string Log)> RegisterScheduleAsync(AppConfig config)
