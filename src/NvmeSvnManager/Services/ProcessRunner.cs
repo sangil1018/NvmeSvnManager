@@ -6,6 +6,12 @@ namespace NvmeSvnManager.Services;
 
 public static class ProcessRunner
 {
+    static ProcessRunner()
+    {
+        // 단위 테스트 등 Program.Main 외부에서 호출해도 한글 OEM 코드페이지(949)가 동작하도록 사전 등록
+        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+    }
+
     private static Encoding ResolveOemEncoding()
     {
         try

@@ -1,11 +1,24 @@
 using System.Diagnostics;
 using System.ServiceProcess;
 using System.Text;
+using System.Text.RegularExpressions;
 
 namespace NvmeSvnManager.Services;
 
 public class SvnServiceManager
 {
+    private static readonly Regex ManagedGeneralKeyRegex = new(
+        @"^\s*#*\s*(anon-access|auth-access|password-db)\s*=",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private readonly Func<string, string, int, CancellationToken, Task<(int ExitCode, string Output)>> _processRunner;
+
+    public SvnServiceManager(
+        Func<string, string, int, CancellationToken, Task<(int ExitCode, string Output)>>? processRunner = null)
+    {
+        _processRunner = processRunner ?? ProcessRunner.RunAsync;
+    }
+
     private static T WithServiceList<T>(Func<ServiceController[], T> action, T fallback)
     {
         ServiceController[]? services = null;
@@ -30,7 +43,7 @@ public class SvnServiceManager
         }
     }
 
-    public bool ServiceExists(string serviceName)
+    public virtual bool ServiceExists(string serviceName)
     {
         if (string.IsNullOrWhiteSpace(serviceName)) return false;
 
@@ -77,8 +90,8 @@ public class SvnServiceManager
             return (false, "", "올바른 저장소 이름을 입력하세요.");
 
         var clean = repoName.Trim();
-        if (clean == "." || clean == ".." || clean.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
-            return (false, "", "저장소 이름에 사용할 수 없는 문자가 있거나 '.', '..'는 허용되지 않습니다.");
+        if (clean == "." || clean == ".." || clean.EndsWith('.') || clean.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+            return (false, "", "저장소 이름에 사용할 수 없는 문자가 있거나 '.', '..' 및 끝 '.'는 허용되지 않습니다.");
 
         return (true, clean, "");
     }
@@ -173,7 +186,7 @@ public class SvnServiceManager
     public async Task<bool> IsServiceConfigUpToDateAsync(string serviceName, string svnServePath, string cleanRoot, int port)
     {
         if (!ServiceExists(serviceName)) return false;
-        var (code, output) = await ProcessRunner.RunAsync("sc.exe", $"qc \"{serviceName}\"");
+        var (code, output) = await _processRunner("sc.exe", $"qc \"{serviceName}\"", 120_000, CancellationToken.None);
         if (code != 0) return false;
         return ParseServiceConfigMatches(output, svnServePath, cleanRoot, port);
     }
@@ -228,6 +241,9 @@ public class SvnServiceManager
         var (nameValid, cleanName, nameErr) = ValidateServiceName(serviceName);
         if (!nameValid) return (false, nameErr);
 
+        if (port is < 1 or > 65535)
+            return (false, "서비스 포트는 1~65535 범위여야 합니다.");
+
         if (!File.Exists(svnServePath))
             return (false, $"svnserve.exe 파일을 찾을 수 없습니다: {svnServePath}");
 
@@ -243,7 +259,7 @@ public class SvnServiceManager
         {
             await StopAsync(cleanName);
             string configArgs = BuildScConfigArguments(cleanName, svnServePath, cleanRoot, port);
-            var (code, output) = await ProcessRunner.RunAsync("sc.exe", configArgs);
+            var (code, output) = await _processRunner("sc.exe", configArgs, 120_000, CancellationToken.None);
             if (code != 0)
                 return (false, $"기존 서비스 갱신 실패 (코드 {code}): {output}");
             actionLabel = "갱신";
@@ -251,15 +267,15 @@ public class SvnServiceManager
         else
         {
             string scArgs = BuildScCreateArguments(cleanName, svnServePath, cleanRoot, port);
-            var (code, output) = await ProcessRunner.RunAsync("sc.exe", scArgs);
+            var (code, output) = await _processRunner("sc.exe", scArgs, 120_000, CancellationToken.None);
             if (code != 0)
                 return (false, $"서비스 등록 실패 (코드 {code}): {output}");
             actionLabel = "등록";
         }
 
         // 서비스 장애 복구(자동 재시작) 정책 및 비정상 종료코드 복구 플래그 적용
-        var (failCode, failOutput) = await ProcessRunner.RunAsync("sc.exe", BuildScFailureArguments(cleanName));
-        await ProcessRunner.RunAsync("sc.exe", $"failureflag \"{cleanName}\" 1");
+        var (failCode, failOutput) = await _processRunner("sc.exe", BuildScFailureArguments(cleanName), 120_000, CancellationToken.None);
+        await _processRunner("sc.exe", $"failureflag \"{cleanName}\" 1", 120_000, CancellationToken.None);
         string recoveryLog = failCode == 0
             ? $"{Environment.NewLine}장애 복구 정책 적용 완료 (지연된 자동 시작 + 10/30/60초 자동 재시작)"
             : $"{Environment.NewLine}장애 복구 정책 설정 경고 (코드 {failCode}): {failOutput}";
@@ -279,7 +295,7 @@ public class SvnServiceManager
         if (!nameValid) return (false, nameErr);
 
         await StopAsync(cleanName);
-        var (code, output) = await ProcessRunner.RunAsync("sc.exe", $"delete \"{cleanName}\"");
+        var (code, output) = await _processRunner("sc.exe", $"delete \"{cleanName}\"", 120_000, CancellationToken.None);
         var fwLog = await ConfigureFirewallAsync(cleanName, port, allow: false);
 
         return code == 0
@@ -287,7 +303,7 @@ public class SvnServiceManager
             : (false, $"서비스 제거 실패 (코드 {code}): {output}{Environment.NewLine}{fwLog}");
     }
 
-    public Task<(bool Ok, string Log)> StartAsync(string serviceName) => Task.Run(() =>
+    public virtual Task<(bool Ok, string Log)> StartAsync(string serviceName) => Task.Run(() =>
     {
         var (nameValid, cleanName, nameErr) = ValidateServiceName(serviceName);
         if (!nameValid) return (false, nameErr);
@@ -322,7 +338,7 @@ public class SvnServiceManager
         }
     });
 
-    public Task<(bool Ok, string Log)> StopAsync(string serviceName) => Task.Run(() =>
+    public virtual Task<(bool Ok, string Log)> StopAsync(string serviceName) => Task.Run(() =>
     {
         var (nameValid, cleanName, nameErr) = ValidateServiceName(serviceName);
         if (!nameValid) return (false, nameErr);
@@ -364,13 +380,13 @@ public class SvnServiceManager
         string profile = "private,domain")
     {
         string ruleName = $"NVMeSVN_{serviceName}_TCP_{port}";
-        await ProcessRunner.RunAsync("netsh", $"advfirewall firewall delete rule name=\"{ruleName}\"");
+        await _processRunner("netsh", $"advfirewall firewall delete rule name=\"{ruleName}\"", 120_000, CancellationToken.None);
 
         if (!allow) return $"방화벽 규칙 '{ruleName}' 정리 완료";
 
         var safeProfile = string.IsNullOrWhiteSpace(profile) ? "private,domain" : profile.Trim();
-        var (code, output) = await ProcessRunner.RunAsync("netsh",
-            BuildFirewallAddArguments(ruleName, port, safeProfile));
+        var (code, output) = await _processRunner("netsh",
+            BuildFirewallAddArguments(ruleName, port, safeProfile), 120_000, CancellationToken.None);
 
         return code == 0
             ? $"방화벽 인바운드 TCP {port} 허용 완료 (프로파일: {safeProfile})"
@@ -408,7 +424,7 @@ public class SvnServiceManager
         if (Directory.Exists(targetPath))
             return (false, $"이미 존재하는 폴더입니다: {targetPath}");
 
-        var (code, output) = await ProcessRunner.RunAsync(svnAdminPath, $"create \"{targetPath}\"");
+        var (code, output) = await _processRunner(svnAdminPath, $"create \"{targetPath}\"", 120_000, CancellationToken.None);
         if (code != 0)
             return (false, $"저장소 생성 실패 (코드 {code}): {output}");
 
@@ -440,14 +456,6 @@ public class SvnServiceManager
             bool inGeneral = false;
             bool injected = false;
 
-            static bool IsManagedGeneralKey(string trimmedLine)
-            {
-                var uncommented = trimmedLine.TrimStart('#', ' ', '\t');
-                return uncommented.StartsWith("anon-access", StringComparison.OrdinalIgnoreCase)
-                    || uncommented.StartsWith("auth-access", StringComparison.OrdinalIgnoreCase)
-                    || uncommented.StartsWith("password-db", StringComparison.OrdinalIgnoreCase);
-            }
-
             foreach (var line in lines)
             {
                 var trimmed = line.Trim();
@@ -465,8 +473,8 @@ public class SvnServiceManager
                     continue;
                 }
 
-                // [general] 섹션 내 중복 키(기존 주석/설정) 제거 후 상단 표준 값만 유지
-                if (inGeneral && IsManagedGeneralKey(trimmed))
+                // [general] 섹션 내 설명 주석(### password-db option ...)은 보존하고 실제/주석 키 대입문만 교체
+                if (inGeneral && ManagedGeneralKeyRegex.IsMatch(line))
                     continue;
 
                 output.Add(line);
@@ -501,7 +509,7 @@ public class SvnServiceManager
 
         try
         {
-            Process.Start(new ProcessStartInfo("notepad.exe", $"\"{fullPath}\"") { UseShellExecute = true });
+            using var _ = Process.Start(new ProcessStartInfo("notepad.exe", $"\"{fullPath}\"") { UseShellExecute = true });
             return (true, $"편집기 열기: {fullPath}");
         }
         catch (Exception ex)

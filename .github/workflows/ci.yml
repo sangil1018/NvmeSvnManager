@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build, Test & Smoke Publish (win-x64)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Restore dependencies
+        run: |
+          dotnet restore NvmeSvnManager.sln
+          if ($LASTEXITCODE -ne 0) { throw "dotnet restore 실패 ($LASTEXITCODE)" }
+
+      - name: Build (Release)
+        run: |
+          dotnet build NvmeSvnManager.sln -c Release --no-restore
+          if ($LASTEXITCODE -ne 0) { throw "dotnet build 실패 ($LASTEXITCODE)" }
+
+      - name: Run unit tests
+        run: |
+          dotnet test NvmeSvnManager.sln -c Release --no-build --verbosity normal
+          if ($LASTEXITCODE -ne 0) { throw "dotnet test 실패 ($LASTEXITCODE)" }
+
+      - name: Smoke publish single-file portable EXE
+        run: |
+          dotnet publish src/NvmeSvnManager/NvmeSvnManager.csproj `
+            -c Release `
+            -r win-x64 `
+            --self-contained false `
+            -p:PublishSingleFile=true `
+            -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:EnableCompressionInSingleFile=false `
+            -o publish-check
+          if ($LASTEXITCODE -ne 0) { throw "dotnet publish 실패 ($LASTEXITCODE)" }
+
+          $exePath = "publish-check/NvmeSvnManager.exe"
+          if (-not (Test-Path $exePath)) {
+            throw "단일 실행 파일이 생성되지 않았습니다: $exePath"
+          }
+          $sizeMb = [Math]::Round((Get-Item $exePath).Length / 1MB, 2)
+          Write-Host "CI 스모크 배포 성공: $exePath ($sizeMb MB)"

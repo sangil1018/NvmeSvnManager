@@ -1,0 +1,198 @@
+name: Release
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      force_release:
+        description: '기존 태그가 있어도 릴리즈 산출물을 강제로 다시 빌드·업로드합니다.'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Build, Test & Auto Release (win-x64)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Check version and tag
+        id: meta
+        env:
+          FORCE_RELEASE: ${{ github.event.inputs.force_release || 'false' }}
+        run: |
+          [xml]$csproj = Get-Content -Path "src/NvmeSvnManager/NvmeSvnManager.csproj" -Encoding UTF8
+          $version = ($csproj.Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1).Trim()
+          if ([string]::IsNullOrWhiteSpace($version)) {
+            throw "NvmeSvnManager.csproj에서 <Version> 값을 찾을 수 없습니다."
+          }
+
+          $tag = "v$version"
+          git fetch --tags origin | Out-Null
+          $existingTag = (git tag -l $tag | Out-String).Trim()
+          $tagExists = -not [string]::IsNullOrWhiteSpace($existingTag)
+          $shouldRelease = (-not $tagExists) -or ($env:FORCE_RELEASE -eq "true")
+
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "tag_exists=$($tagExists.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "should_release=$($shouldRelease.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+          Write-Host "csproj 버전: $version / 태그: $tag / 기존 태그 존재: $tagExists / 릴리즈 실행: $shouldRelease"
+
+      - name: Restore dependencies
+        run: |
+          dotnet restore NvmeSvnManager.sln
+          if ($LASTEXITCODE -ne 0) { throw "dotnet restore 실패 ($LASTEXITCODE)" }
+
+      - name: Build (Release)
+        run: |
+          dotnet build NvmeSvnManager.sln -c Release --no-restore
+          if ($LASTEXITCODE -ne 0) { throw "dotnet build 실패 ($LASTEXITCODE)" }
+
+      - name: Run unit tests
+        run: |
+          dotnet test NvmeSvnManager.sln -c Release --no-build --verbosity normal
+          if ($LASTEXITCODE -ne 0) { throw "dotnet test 실패 ($LASTEXITCODE)" }
+
+      - name: Skip release notice
+        if: steps.meta.outputs.should_release != 'true'
+        run: |
+          Write-Host "태그 ${{ steps.meta.outputs.tag }} 가 이미 존재하므로 CI 검증만 완료하고 릴리즈 생성은 건너뜁니다."
+
+      - name: Build release assets and checksums
+        if: steps.meta.outputs.should_release == 'true'
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          $assetsDir = "release-assets"
+          if (Test-Path $assetsDir) { Remove-Item $assetsDir -Recurse -Force }
+          New-Item -ItemType Directory -Path $assetsDir | Out-Null
+
+          # 1. Portable 단일 EXE (.NET 8 Desktop Runtime 설치 PC용)
+          dotnet publish src/NvmeSvnManager/NvmeSvnManager.csproj `
+            -c Release `
+            -r win-x64 `
+            --self-contained false `
+            -p:PublishSingleFile=true `
+            -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:EnableCompressionInSingleFile=false `
+            -o publish-portable
+          if ($LASTEXITCODE -ne 0) { throw "Portable 배포 실패 ($LASTEXITCODE)" }
+
+          $portableDest = Join-Path $assetsDir "NvmeSvnManager-$($env:TAG)-win-x64-portable.exe"
+          Copy-Item "publish-portable/NvmeSvnManager.exe" $portableDest -Force
+
+          # 2. Standalone 단일 EXE (런타임 미설치 PC용 자체 포함)
+          dotnet publish src/NvmeSvnManager/NvmeSvnManager.csproj `
+            -c Release `
+            -r win-x64 `
+            --self-contained true `
+            -p:PublishSingleFile=true `
+            -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:EnableCompressionInSingleFile=true `
+            -o publish-standalone
+          if ($LASTEXITCODE -ne 0) { throw "Standalone 배포 실패 ($LASTEXITCODE)" }
+
+          $standaloneDest = Join-Path $assetsDir "NvmeSvnManager-$($env:TAG)-win-x64-standalone.exe"
+          Copy-Item "publish-standalone/NvmeSvnManager.exe" $standaloneDest -Force
+
+          # 3. 공식 PDF 매뉴얼 2종 복사
+          foreach ($pdf in @("docs/NvmeSvnManager_UserManual.pdf", "docs/NvmeSvnManager_OperationsScenario.pdf")) {
+            if (Test-Path $pdf) {
+              Copy-Item $pdf (Join-Path $assetsDir (Split-Path $pdf -Leaf)) -Force
+            }
+          }
+
+          # 4. SHA256SUMS.txt 생성 (UTF-8 No-BOM, 소문자 64자 + 공백 2칸 + 파일명)
+          $files = Get-ChildItem -Path $assetsDir -File | Sort-Object Name
+          $sumLines = foreach ($f in $files) {
+            $hash = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($f.Name)"
+          }
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllLines((Join-Path (Resolve-Path $assetsDir) "SHA256SUMS.txt"), $sumLines, $utf8NoBom)
+
+          # 5. 다운로드 파일 크기 표가 포함된 release-notes.md 생성
+          $rows = foreach ($f in (Get-ChildItem -Path $assetsDir -File | Sort-Object Name)) {
+            $sizeText = if ($f.Length -ge 1MB) {
+              "{0:F2} MB" -f ($f.Length / 1MB)
+            } elseif ($f.Length -ge 1KB) {
+              "{0:F1} KB" -f ($f.Length / 1KB)
+            } else {
+              "$($f.Length) B"
+            }
+            $desc = switch -Wildcard ($f.Name) {
+              "*standalone.exe" { "`.NET` 런타임 설치 없이 실행 가능한 자체 포함 단일 실행 파일 (권장)" }
+              "*portable.exe" { "`.NET 8 Desktop Runtime` 설치 PC용 초경량 단일 실행 파일" }
+              "*UserManual.pdf" { "공식 사용자 매뉴얼 PDF" }
+              "*OperationsScenario.pdf" { "PC 이동식 실전 운영 시나리오 가이드 PDF" }
+              "SHA256SUMS.txt" { "배포 파일 무결성 검증용 SHA-256 체크섬" }
+              default { "배포 첨부 파일" }
+            }
+            "| ``$($f.Name)`` | $sizeText | $desc |"
+          }
+
+          $notes = @(
+            "## NVMe 외장 SVN 서버 매니저 (NvmeSvnManager) $($env:TAG)",
+            "",
+            "GitHub Actions 자동 빌드·검증 파이프라인을 통해 배포된 릴리즈입니다.",
+            "",
+            "### 다운로드 파일 안내",
+            "",
+            "| 파일명 | 크기 | 설명 |",
+            "| :--- | ---: | :--- |"
+          ) + $rows
+
+          [System.IO.File]::WriteAllLines((Join-Path (Get-Location) "release-notes.md"), $notes, $utf8NoBom)
+
+      - name: Create or update GitHub Release
+        if: steps.meta.outputs.should_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          TAG_EXISTS: ${{ steps.meta.outputs.tag_exists }}
+        run: |
+          $assetPaths = (Get-ChildItem -Path "release-assets" -File | Sort-Object Name).FullName
+
+          $releaseExists = $false
+          gh release view $env:TAG 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            $releaseExists = $true
+          }
+
+          if ($releaseExists) {
+            Write-Host "기존 릴리즈 $($env:TAG)에 산출물을 덮어씁니다."
+            gh release upload $env:TAG $assetPaths --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload 실패 ($LASTEXITCODE)" }
+          } else {
+            Write-Host "새 릴리즈 $($env:TAG)를 생성합니다."
+            gh release create $env:TAG $assetPaths `
+              --title "NvmeSvnManager $($env:TAG)" `
+              --notes-file "release-notes.md" `
+              --generate-notes `
+              --target "$env:GITHUB_SHA"
+            if ($LASTEXITCODE -ne 0) { throw "gh release create 실패 ($LASTEXITCODE)" }
+          }

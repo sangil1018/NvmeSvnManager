@@ -8,12 +8,39 @@ namespace NvmeSvnManager.Services;
 public class BackupSchedulerService
 {
     private const string TimestampFormat = "yyyyMMdd_HHmmss";
-    private readonly AppLogger _logger;
+    private static readonly HashSet<string> ValidDaysOfWeek = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"
+    };
 
-    public BackupSchedulerService(AppLogger logger)
+    private readonly AppLogger _logger;
+    private readonly Func<string, string, int, CancellationToken, Task<(int ExitCode, string Output)>> _processRunner;
+    private readonly string _lockFilePath;
+    private readonly Func<string?, string?, bool> _sameDriveChecker;
+
+    public BackupSchedulerService(
+        AppLogger logger,
+        Func<string, string, int, CancellationToken, Task<(int ExitCode, string Output)>>? processRunner = null,
+        string? lockFilePath = null,
+        Func<string?, string?, bool>? sameDriveChecker = null)
     {
         _logger = logger;
+        _processRunner = processRunner ?? ProcessRunner.RunAsync;
+        _lockFilePath = string.IsNullOrWhiteSpace(lockFilePath)
+            ? Path.Combine(_logger.LogDirectory, ".backup.lock")
+            : lockFilePath;
+        _sameDriveChecker = sameDriveChecker ?? AreOnSameDrive;
     }
+
+    public static bool IsValidTaskName(string? taskName)
+    {
+        if (string.IsNullOrWhiteSpace(taskName)) return false;
+        var trimmed = taskName.Trim();
+        return !trimmed.Contains('"') && !trimmed.Any(char.IsControl);
+    }
+
+    public static bool IsValidDayOfWeek(string? dayOfWeek) =>
+        !string.IsNullOrWhiteSpace(dayOfWeek) && ValidDaysOfWeek.Contains(dayOfWeek.Trim());
 
     /// <summary>
     /// 단일 저장소 루트 또는 다중 저장소 상위 폴더에서 SVN 저장소(format 파일 + db 폴더 보유) 자동 탐색
@@ -121,48 +148,46 @@ public class BackupSchedulerService
         }
     }
 
-    private static (Mutex? LockObj, bool Acquired) TryAcquireBackupMutex()
+    private (FileStream? LockStream, bool Acquired) TryAcquireBackupLock()
     {
-        Mutex? mutex = null;
-        try
+        // Mutex는 await 이후 다른 스레드에서 ReleaseMutex() 호출 시 ApplicationException이 발생할 수 있고
+        // Session 0(SYSTEM)과 사용자 세션 간 권한 충돌 위험도 있어 스레드 친화성이 없는 잠금 파일을 사용
+        string[] candidatePaths =
+        [
+            _lockFilePath,
+            Path.Combine(Path.GetTempPath(), "NvmeSvnManager_backup.lock")
+        ];
+
+        foreach (var path in candidatePaths)
         {
             try
             {
-                mutex = new Mutex(false, @"Global\NvmeSvnManager_BackupLock");
+                var dir = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(dir))
+                    Directory.CreateDirectory(dir);
+
+                var stream = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+                return (stream, true);
+            }
+            catch (IOException)
+            {
+                // 다른 백업 작업이 동일 잠금 파일을 배타적으로 보유 중
+                return (null, false);
             }
             catch (UnauthorizedAccessException)
             {
-                // 비관리자/제한 세션에서는 로컬 세션 뮤텍스로 폴백
-                mutex = new Mutex(false, @"Local\NvmeSvnManager_BackupLock");
+                // 현재 경로에 쓰기 권한이 없으면 임시 폴더 폴백 시도
             }
+        }
 
-            try
-            {
-                bool acquired = mutex.WaitOne(0);
-                if (!acquired)
-                {
-                    mutex.Dispose();
-                    return (null, false);
-                }
-                return (mutex, true);
-            }
-            catch (AbandonedMutexException)
-            {
-                // 이전 프로세스가 비정상 종료된 경우 잠금을 정상 인계받음
-                return (mutex, true);
-            }
-        }
-        catch
-        {
-            mutex?.Dispose();
-            return (null, true);
-        }
+        // 모든 잠금 파일 경로 생성이 불가능한 예외 환경에서는 백업 자체는 막지 않음
+        return (null, true);
     }
 
     public async Task<(bool Ok, string Summary)> RunBackupAsync(AppConfig config)
     {
         // 수동 백업(UI)과 예약 백업(--run-backup)의 동시 중복 실행 방지
-        var (backupMutex, lockAcquired) = TryAcquireBackupMutex();
+        var (backupLock, lockAcquired) = TryAcquireBackupLock();
         if (!lockAcquired)
         {
             var msg = "다른 백업 작업이 이미 실행 중입니다. 완료 후 다시 시도하세요.";
@@ -176,11 +201,7 @@ public class BackupSchedulerService
         }
         finally
         {
-            if (backupMutex != null)
-            {
-                try { backupMutex.ReleaseMutex(); } catch { }
-                backupMutex.Dispose();
-            }
+            backupLock?.Dispose();
         }
     }
 
@@ -219,7 +240,7 @@ public class BackupSchedulerService
         }
 
         // 원본 외장 SSD와 동일한 드라이브로의 백업 차단
-        if (AreOnSameDrive(config.RepositoryRoot, config.BackupDestination))
+        if (_sameDriveChecker(config.RepositoryRoot, config.BackupDestination))
         {
             var msg = $"백업 저장 경로({config.BackupDestination})는 원본 외장 드라이브({config.RepositoryRoot})와 다른 물리 드라이브를 지정해야 합니다.";
             _logger.Error(msg);
@@ -262,14 +283,15 @@ public class BackupSchedulerService
 
         foreach (var repoPath in repos)
         {
-            var repoName = Path.GetFileName(repoPath.TrimEnd('\\'));
+            var repoName = Path.GetFileName(repoPath.TrimEnd('\\', '/'));
             var destRepoPath = Path.Combine(sessionDir, repoName);
 
             _logger.Info($"hotcopy 시작: {repoName} → {destRepoPath}");
-            var (code, output) = await ProcessRunner.RunAsync(
+            var (code, output) = await _processRunner(
                 svnAdminPath,
                 $"hotcopy \"{repoPath}\" \"{destRepoPath}\"",
-                timeoutMs: timeoutMs);
+                timeoutMs,
+                CancellationToken.None);
 
             if (code != 0)
             {
@@ -281,10 +303,11 @@ public class BackupSchedulerService
             if (config.VerifyBackupAfterHotcopy)
             {
                 _logger.Info($"무결성 검증 시작 (svnadmin verify): {repoName}");
-                var (vCode, vOutput) = await ProcessRunner.RunAsync(
+                var (vCode, vOutput) = await _processRunner(
                     svnAdminPath,
                     $"verify -q \"{destRepoPath}\"",
-                    timeoutMs: timeoutMs);
+                    timeoutMs,
+                    CancellationToken.None);
 
                 if (vCode != 0)
                 {
@@ -427,6 +450,9 @@ public class BackupSchedulerService
 
     public async Task<(bool Ok, string Log)> RegisterScheduleAsync(AppConfig config)
     {
+        if (!IsValidTaskName(config.TaskName))
+            return (false, "작업 스케줄러 이름이 올바르지 않습니다.");
+
         var exePath = Environment.ProcessPath;
         if (string.IsNullOrWhiteSpace(exePath) || !File.Exists(exePath))
             return (false, "현재 실행 파일 경로를 확인할 수 없습니다.");
@@ -434,8 +460,12 @@ public class BackupSchedulerService
         if (!TimeSpan.TryParseExact(config.ScheduleTime, @"hh\:mm", CultureInfo.InvariantCulture, out _))
             return (false, "스케줄 시간 형식이 올바르지 않습니다 (예: 03:00).");
 
+        if (config.ScheduleFrequency.Equals("WEEKLY", StringComparison.OrdinalIgnoreCase) &&
+            !IsValidDayOfWeek(config.ScheduleDayOfWeek))
+            return (false, "주간 스케줄 요일 값이 올바르지 않습니다 (MON~SUN).");
+
         string args = BuildSchTasksCreateArguments(config, exePath);
-        var (code, output) = await ProcessRunner.RunAsync("schtasks.exe", args);
+        var (code, output) = await _processRunner("schtasks.exe", args, 120_000, CancellationToken.None);
 
         string accountLabel = config.RunScheduleAsSystem ? "SYSTEM 무인 실행" : "현재 사용자";
         return code == 0
@@ -445,7 +475,10 @@ public class BackupSchedulerService
 
     public async Task<(bool Ok, string Log)> DeleteScheduleAsync(string taskName)
     {
-        var (code, output) = await ProcessRunner.RunAsync("schtasks.exe", $"/Delete /TN \"{taskName}\" /F");
+        if (!IsValidTaskName(taskName))
+            return (false, "작업 스케줄러 이름이 올바르지 않습니다.");
+
+        var (code, output) = await _processRunner("schtasks.exe", $"/Delete /TN \"{taskName}\" /F", 120_000, CancellationToken.None);
         return code == 0
             ? (true, $"작업 스케줄러 '{taskName}' 삭제 완료")
             : (false, $"작업 스케줄러 삭제 실패 (코드 {code}): {output}");
@@ -453,7 +486,9 @@ public class BackupSchedulerService
 
     public async Task<string> QueryScheduleStatusAsync(string taskName)
     {
-        var (code, output) = await ProcessRunner.RunAsync("schtasks.exe", $"/Query /TN \"{taskName}\" /FO LIST");
+        if (!IsValidTaskName(taskName)) return "미등록";
+
+        var (code, output) = await _processRunner("schtasks.exe", $"/Query /TN \"{taskName}\" /FO LIST", 120_000, CancellationToken.None);
         if (code != 0) return "미등록";
         return output;
     }
