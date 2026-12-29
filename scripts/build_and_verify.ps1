@@ -21,10 +21,14 @@ if (($sdks -join "`n") -notmatch "(?m)^8\.") {
 
 Write-Host "`n=== [2/5] NuGet 복원 및 Release 빌드 ===" -ForegroundColor Cyan
 dotnet restore $SlnPath
+if ($LASTEXITCODE -ne 0) { throw "dotnet restore 실패 (종료 코드: $LASTEXITCODE)" }
+
 dotnet build $SlnPath -c Release --no-restore
+if ($LASTEXITCODE -ne 0) { throw "dotnet build 실패 (종료 코드: $LASTEXITCODE)" }
 
 Write-Host "`n=== [3/5] 단위 테스트 검수 실행 ===" -ForegroundColor Cyan
 dotnet test $SlnPath -c Release --no-build --verbosity normal
+if ($LASTEXITCODE -ne 0) { throw "dotnet test 실패 (종료 코드: $LASTEXITCODE)" }
 
 Write-Host "`n=== [4/5] 단일 포터블 EXE 배포 ===" -ForegroundColor Cyan
 if (Test-Path $PublishDir) { Remove-Item $PublishDir -Recurse -Force }
@@ -38,6 +42,7 @@ dotnet publish $AppProj `
     -p:IncludeNativeLibrariesForSelfExtract=true `
     -p:EnableCompressionInSingleFile=$scFlag `
     -o $PublishDir
+if ($LASTEXITCODE -ne 0) { throw "dotnet publish 실패 (종료 코드: $LASTEXITCODE)" }
 
 Write-Host "`n=== [5/5] 산출물 검증 ===" -ForegroundColor Cyan
 $exePath = Join-Path $PublishDir "NvmeSvnManager.exe"
